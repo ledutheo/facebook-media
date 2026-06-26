@@ -62,48 +62,90 @@ def iter_media_files(roots: Iterable[Path]) -> Iterable[Path]:
 
 
 def find_year_in_nearby_html(p: Path) -> int | None:
-    """Cherche une année dans les fichiers .html proches (très utile pour les exports Facebook)."""
-    for dist in range(4):
+    """Cherche une année dans les .html proches + structure posts/album classique FB.
+    Préfère l'année la plus ancienne.
+    """
+    candidates: list[int] = []
+
+    # Ancêtres classiques
+    for dist in range(5):
         try:
             parent = p.parents[dist]
         except (IndexError, AttributeError):
             parent = p.parent
-        for h in list(parent.glob("*.html"))[:5]:
+        for h in list(parent.glob("*.html"))[:6]:
             try:
                 txt = h.read_text(encoding="utf-8", errors="ignore")
-                # Années nues
                 for m in re.finditer(r'\b(19|20)\d{2}\b', txt):
                     y = int(m.group(0))
                     if 1990 <= y <= 2035:
-                        return y
-                # Dates françaises "12 janvier 2018"
-                for m in re.finditer(r'\d{1,2}\s+[a-zéûa-z]+\s+(20\d{2})', txt, re.I):
-                    y = int(m.group(1))
-                    if 1990 <= y <= 2035:
-                        return y
+                        candidates.append(y)
             except Exception:
                 continue
+
+    # Cherche aussi dans les dossiers "posts" et "album" en remontant
+    cur = p.parent
+    for _ in range(6):
+        if "posts" in str(cur).lower() or "album" in str(cur).lower():
+            for h in list(cur.rglob("*.html"))[:8]:
+                try:
+                    txt = h.read_text(encoding="utf-8", errors="ignore")
+                    for m in re.finditer(r'\b(19|20)\d{2}\b', txt):
+                        y = int(m.group(0))
+                        if 1990 <= y <= 2035:
+                            candidates.append(y)
+                except:
+                    pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    if candidates:
+        # On prend la plus ancienne, en excluant si possible les années très récentes de l'export
+        c = sorted(set(candidates))
+        for y in c:
+            if y < 2024:   # heuristique : on préfère les années "avant l'export récent"
+                return y
+        return c[0]
     return None
 
 
-def get_media_year(p: Path) -> int | None:
-    """Extrait une année depuis le nom/chemin ou fichiers HTML proches, fallback mtime."""
-    # 1. Année dans nom ou chemin (bon pour Google, parfois FB)
-    haystack = " ".join([str(p.name)] + [str(part) for part in p.parts])
-    for m in re.finditer(r'\b(19|20)\d{2}\b', haystack):
+def get_media_year(p: Path, export_roots: list[Path] | None = None) -> int | None:
+    """Extrait année de façon intelligente.
+
+    Priorité :
+    1. Année DANS LE NOM DE FICHIER
+    2. Année dans dossiers "profonds" (sauf si ça ressemble à la date du nom d export)
+    3. Dates dans .html proches (posts, album...)
+    4. mtime (rarement utile sur FB)
+    """
+    name = p.name
+
+    # 1. Nom de fichier
+    for m in re.finditer(r'\b(19|20)\d{2}\b', name):
         y = int(m.group(0))
         if 1990 <= y <= 2035:
             return y
 
-    # 2. Fichiers HTML à proximité (spécialement utile Facebook)
+    # 2. Dossiers internes (on saute les segments racine qui contiennent souvent la date de l export)
+    parts = list(p.parts)
+    for i, text in enumerate(parts):
+        if i < 2 and ("facebook" in text.lower() or "export" in text.lower() or "takeout" in text.lower()):
+            continue
+        for m in re.finditer(r'\b(19|20)\d{2}\b', str(text)):
+            y = int(m.group(0))
+            if 1990 <= y <= 2030:   # un peu plus strict
+                return y
+
+    # 3. HTML
     y = find_year_in_nearby_html(p)
     if y:
         return y
 
-    # 3. Fallback mtime (souvent imprécis sur exports FB)
+    # 4. mtime seulement si raisonnable (pas la date d extraction)
     try:
         y = datetime.fromtimestamp(p.stat().st_mtime).year
-        if 1990 <= y <= 2035:
+        if 1990 <= y <= 2023:
             return y
     except Exception:
         pass
@@ -157,7 +199,12 @@ def extract_media(
 
         # === Calcul destination ===
         year = get_media_year(src) if by_year else None
-        year_dir = str(year) if year else None
+        if by_year:
+            if year and year >= 2025:
+                year = None
+            year_dir = str(year) if year else "date_inconnue"
+        else:
+            year_dir = None
 
         if flatten:
             name = src.name
